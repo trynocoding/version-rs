@@ -1,6 +1,6 @@
 # version-rs
 
-**Go 工程师的 Rust 源码陪读** · [从一个消失的 continue 开始](docs/ai/go-to-rust.md) · [下载离线对照版](https://raw.githubusercontent.com/trynocoding/version-rs/refs/heads/learn/go-to-rust/docs/ai/go-to-rust.html)
+**Go 工程师的 Rust 源码陪读** · [从一个消失的 continue 开始](docs/ai/go-to-rust.md) · [复习 cache_window](docs/ai/cache-window.md) · [下载离线对照版](https://raw.githubusercontent.com/trynocoding/version-rs/refs/heads/learn/go-to-rust/docs/ai/go-to-rust.html)
 
 当前分支 `learn/go-to-rust` 把循环、提前返回和后台任务展开。下载 HTML 后用浏览器打开，可以在原版、学习版和测试之间切换。先运行 `cargo test --locked cache_window`，无需 Kubernetes 集群。下方徽章及预构建镜像来自上游。
 
