@@ -1,6 +1,6 @@
 use axum::extract::{Path, State};
-use axum::{http::StatusCode, response::IntoResponse, routing, Json, Router};
-use futures::{future, StreamExt};
+use axum::{http::StatusCode, routing, Json, Router};
+use futures::{pin_mut, StreamExt};
 use k8s_openapi::api::apps::v1::Deployment;
 use kube::runtime::{reflector, watcher, WatchStreamExt};
 use kube::{Api, Client, ResourceExt};
@@ -15,38 +15,119 @@ struct Entry {
 }
 type Cache = reflector::Store<Deployment>;
 
+// 练习 2：先保留每个提前返回，再逐处换成 ?。
+#[allow(clippy::question_mark)]
 fn deployment_to_entry(d: &Deployment) -> Option<Entry> {
     let name = d.name_any();
-    let namespace = d.namespace()?;
-    let tpl = d.spec.template.spec.as_ref()?;
-    let img = tpl.containers.get(0)?.image.as_ref()?;
-    let splits = img.splitn(2, ':').collect::<Vec<_>>();
-    let (container, version) = match *splits.as_slice() {
-        [c, v] => (c.to_owned(), v.to_owned()),
-        [c] => (c.to_owned(), "latest".to_owned()),
-        _ => return None,
+    let namespace = match d.namespace() {
+        Some(ns) => ns,
+        None => return None,
     };
-    Some(Entry { name, namespace, container, version })
+
+    // 从借来的 Deployment 中读取字段，不能把整个 PodSpec 搬走。
+    let pod = match &d.spec.template.spec {
+        Some(spec) => spec,
+        None => return None,
+    };
+    let first = match pod.containers.first() {
+        Some(container) => container,
+        None => return None,
+    };
+    let image = match &first.image {
+        Some(value) => value,
+        None => return None,
+    };
+
+    // 和上游一样只切第一个冒号，保留含仓库端口时的原有行为。
+    let container: String;
+    let version: String;
+    match image.split_once(':') {
+        Some((repo, tag)) => {
+            container = repo.to_owned();
+            version = tag.to_owned();
+        }
+        None => {
+            container = image.to_owned();
+            version = String::from("latest");
+        }
+    }
+
+    let entry = Entry { container, name, namespace, version };
+    Some(entry)
 }
 
-// - GET /versions/:namespace/:name
+// 练习 1：把 filter_map 还原成循环，找出哪一行相当于 Go 的 append。
+async fn get_versions(state: State<Cache>) -> Json<Vec<Entry>> {
+    let store = state.0;
+    let deployments = store.state();
+    let mut entries: Vec<Entry> = Vec::new();
+
+    for deployment in &deployments {
+        let result = deployment_to_entry(deployment);
+        match result {
+            Some(entry) => entries.push(entry),
+            None => continue,
+        }
+    }
+
+    Json(entries)
+}
+
 #[derive(serde::Deserialize, Debug)]
 struct EntryPath {
     name: String,
     namespace: String,
 }
-async fn get_version(State(store): State<Cache>, Path(p): Path<EntryPath>) -> impl IntoResponse {
-    let key = reflector::ObjectRef::new(&p.name).within(&p.namespace);
-    if let Some(Some(e)) = store.get(&key).map(|d| deployment_to_entry(&d)) {
-        return Ok(Json(e));
-    }
-    Err((StatusCode::NOT_FOUND, "not found"))
+
+// 练习 3：查不到对象和对象无法转换，分别在哪一行退出？
+async fn get_version(
+    state: State<Cache>,
+    path: Path<EntryPath>,
+) -> Result<Json<Entry>, (StatusCode, &'static str)> {
+    let store = state.0;
+    let params = path.0;
+    let key = reflector::ObjectRef::new(&params.name).within(&params.namespace);
+    let not_found = (StatusCode::NOT_FOUND, "not found");
+
+    let deployment = match store.get(&key) {
+        Some(obj) => obj,
+        None => return Err(not_found),
+    };
+    let entry = match deployment_to_entry(&deployment) {
+        Some(value) => value,
+        None => return Err(not_found),
+    };
+
+    Ok(Json(entry))
 }
 
-// - GET /versions
-async fn get_versions(State(store): State<Cache>) -> Json<Vec<Entry>> {
-    let data = store.state().iter().filter_map(|d| deployment_to_entry(d)).collect();
-    Json(data)
+// 练习 4：后台任务负责不断取出下一项，reflector 在交出事件之前更新缓存。
+async fn watch_deployments(api: Api<Deployment>, writer: reflector::store::Writer<Deployment>) {
+    let events = watcher(api, Default::default());
+    let reflected = reflector(writer, events);
+    let objects = reflected.default_backoff().touched_objects();
+    pin_mut!(objects);
+
+    while let Some(result) = objects.next().await {
+        match result {
+            Ok(obj) => debug!("Saw {} in {}", obj.name_any(), obj.namespace().unwrap()),
+            Err(err) => warn!("watcher error: {err}"),
+        }
+    }
+}
+
+async fn health() -> &'static str {
+    "up"
+}
+
+fn routes(reader: Cache) -> Router {
+    let app = Router::new();
+    let app = app.route("/versions", routing::get(get_versions));
+    let app = app.route("/versions/{namespace}/{name}", routing::get(get_version));
+    let app = app.with_state(reader);
+    let app = app.layer(tower_http::trace::TraceLayer::new_for_http());
+    // 保持上游的顺序，健康检查不经过上面的日志层。
+    app.route("/health", routing::get(health))
 }
 
 #[tokio::main]
@@ -56,28 +137,12 @@ async fn main() -> anyhow::Result<()> {
     let api: Api<Deployment> = Api::all(client);
 
     let (reader, writer) = reflector::store();
-    let watch = reflector(writer, watcher(api, Default::default()))
-        .default_backoff()
-        .touched_objects()
-        .for_each(|r| {
-            future::ready(match r {
-                Ok(o) => debug!("Saw {} in {}", o.name_any(), o.namespace().unwrap()),
-                Err(e) => warn!("watcher error: {e}"),
-            })
-        });
-    tokio::spawn(watch); // poll forever
+    tokio::spawn(watch_deployments(api, writer));
 
-    let app = Router::new()
-        .route("/versions", routing::get(get_versions))
-        .route("/versions/{namespace}/{name}", routing::get(get_version))
-        .with_state(reader) // routes can read from the reflector store
-        .layer(tower_http::trace::TraceLayer::new_for_http())
-        // NB: routes added after TraceLayer are not traced
-        .route("/health", routing::get(|| async { "up" }));
-
+    // 此处没有等待缓存完成第一次同步。
+    let app = routes(reader);
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8000").await?;
     axum::serve(listener, app.into_make_service()).await?;
-
     Ok(())
 }
 
